@@ -58,7 +58,7 @@
           "reason": "the validation message of invalid arguments changes with zod 4 / SDK 2.x (cases tagged #invalid-args)"
         }
       ],
-      "issue": null,
+      "issue": "GR0-1702",
       "passes": false,
       "attempts": 0,
       "openFingerprints": [],
