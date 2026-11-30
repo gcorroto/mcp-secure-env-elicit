@@ -553,9 +553,10 @@ export function createChildServerManager(deps: ChildServerManagerDeps): ChildSer
           `Tool "${toolName}" requires task-based execution. Use client.experimental.tasks.callToolStream() instead.`,
         );
       }
-      // No `toolDefinition` on purpose: with it the 2.x client validates the arguments (and structured results)
-      // against the child's DECLARED schema inside the wrapper, so a call the child itself accepts today could be
-      // rejected here without ever reaching it. A proxy forwards; each child validates its own input, as in 1.x.
+      // No `toolDefinition` on purpose: with it the 2.x client compiles the child's DECLARED outputSchema and
+      // validates structured results against it inside the wrapper; a child whose outputSchema is malformed would
+      // then fail on EVERY call ("has an invalid outputSchema"). Without it the client looks up its tools/list
+      // cache, which the raw tools/list request above does not fill, so results are forwarded as in 1.x.
       return await entry.client.callTool(
         { name: toolName, arguments: args ?? {} },
         toolCallRequestOptions(toolTimeoutMs, options),
