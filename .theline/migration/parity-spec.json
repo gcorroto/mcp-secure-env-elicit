@@ -1,0 +1,36 @@
+{
+  "kind": "mcp",
+  "side": {
+    "command": "node",
+    "args": [
+      "dist/index.js"
+    ],
+    "env": {
+      "MCP_SECURE_ENV_TOOL_TIMEOUT_MS": "test"
+    }
+  },
+  "corpus": [
+    {
+      "id": "secure_env_status#minimal",
+      "tool": "secure_env_status",
+      "arguments": {}
+    }
+  ],
+  "skipped": [
+    {
+      "tool": "secure_env_start",
+      "reason": "name suggests side effects (\"start\")"
+    },
+    {
+      "tool": "secure_env_stop",
+      "reason": "name suggests side effects (\"stop\")"
+    }
+  ],
+  "normalize": {},
+  "expectedDiffs": [],
+  "timeoutMs": 30000,
+  "baselineNoise": [
+    "eda80abbf9e1",
+    "b44e8c1208b3"
+  ]
+}
