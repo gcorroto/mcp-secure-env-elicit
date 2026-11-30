@@ -1,4 +1,4 @@
-import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type { RequestOptions } from '@modelcontextprotocol/client';
 
 /**
  * How long a proxied tool call may run before the wrapper gives up on the child.
