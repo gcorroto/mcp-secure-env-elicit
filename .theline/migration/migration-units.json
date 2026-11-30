@@ -59,10 +59,10 @@
         }
       ],
       "issue": "GR0-1702",
-      "passes": false,
+      "passes": true,
       "attempts": 0,
       "openFingerprints": [],
-      "lastMatchRate": null
+      "lastMatchRate": 1
     }
   ]
 }
