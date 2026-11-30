@@ -1,10 +1,11 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { processExists } from '../src/application/lifecycle.js';
 
@@ -17,8 +18,8 @@ import { processExists } from '../src/application/lifecycle.js';
  */
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const TSX_CLI = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-const ENTRY = join(REPO_ROOT, 'src', 'index.ts');
+const TSC = join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+const ENTRY = join(REPO_ROOT, 'dist', 'index.js');
 const CHILD_FIXTURE = fileURLToPath(new URL('./fixtures/echo-server.mjs', import.meta.url));
 
 const EXIT_BUDGET_MS = 15_000;
@@ -26,9 +27,7 @@ const EXIT_BUDGET_MS = 15_000;
 let workDir: string | undefined;
 let wrapper: ChildProcessWithoutNullStreams | undefined;
 
-function writeConfig(pidFile: string): string {
-  const dir = mkdtempSync(join(tmpdir(), 'secure-env-shutdown-'));
-  workDir = dir;
+function writeConfig(dir: string, pidFile: string): string {
   const configPath = join(dir, 'mcp-secure-env.config.json');
   writeFileSync(
     configPath,
@@ -48,14 +47,18 @@ function writeConfig(pidFile: string): string {
 }
 
 /** Start the wrapper the way an MCP client does: over stdio, on a free port. */
-function startWrapper(configPath: string): ChildProcessWithoutNullStreams {
-  const child = spawn(process.execPath, [TSX_CLI, ENTRY, '--config', configPath], {
+function startWrapper(): { child: ChildProcessWithoutNullStreams; pidFile: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'secure-env-shutdown-'));
+  workDir = dir;
+  const pidFile = join(dir, 'child.pid');
+  const configPath = writeConfig(dir, pidFile);
+  const child = spawn(process.execPath, [ENTRY, '--config', configPath], {
     cwd: REPO_ROOT,
-    env: { ...process.env, HOST: '127.0.0.1', PORT: '0' },
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, HOST: '127.0.0.1', PORT: '0' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   wrapper = child;
-  return child;
+  return { child, pidFile };
 }
 
 /** Resolve once `pattern` shows up on the process' stderr. */
@@ -123,6 +126,14 @@ function handshake(child: ChildProcessWithoutNullStreams): void {
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
 }
 
+beforeAll(() => {
+  execFileSync(process.execPath, [TSC, '-p', 'tsconfig.build.json'], {
+    cwd: REPO_ROOT,
+    stdio: 'pipe',
+    timeout: 30_000,
+  });
+}, 30_000);
+
 afterEach(() => {
   if (wrapper?.exitCode === null) {
     wrapper.kill('SIGKILL');
@@ -138,8 +149,12 @@ afterEach(() => {
 
 describe('wrapper lifetime', () => {
   it('exits when the client closes stdin, taking its child servers with it', async () => {
-    const pidFile = join(mkdtempSync(join(tmpdir(), 'secure-env-pid-')), 'child.pid');
-    const child = startWrapper(writeConfig(pidFile));
+    const { child, pidFile } = startWrapper();
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    const stdoutEnded = once(child.stdout, 'end');
 
     await waitForStderr(child, /sign-in page/);
     handshake(child);
@@ -154,13 +169,15 @@ describe('wrapper lifetime', () => {
     const code = await waitForExit(child, EXIT_BUDGET_MS);
     expect(code).toBe(0);
     expect(processExists(childPid)).toBe(false);
+    await stdoutEnded;
+    // Both the start and the shutdown stop change the discoverable tool list.
+    expect(stdout.match(/"method":"notifications\/tools\/list_changed"/g)).toHaveLength(2);
   }, 60_000);
 
   it('exits immediately when stdin is at EOF from the start', async () => {
     // The reproduction from the issue: `node dist/index.js --config … < /dev/null`
     // used to stay alive for ever behind the HTTPS sign-in listener.
-    const pidFile = join(mkdtempSync(join(tmpdir(), 'secure-env-pid-')), 'child.pid');
-    const child = startWrapper(writeConfig(pidFile));
+    const { child } = startWrapper();
 
     await waitForStderr(child, /sign-in page/);
     child.stdin.end();

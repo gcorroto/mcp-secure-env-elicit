@@ -1,14 +1,20 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import {
+  Client,
+  INVALID_REQUEST,
+  ProtocolError,
+  SdkError,
+  SdkErrorCode,
+  // Legacy SSE is still used by deployed child servers.
+  SSEClientTransport,
+  StreamableHTTPClientTransport,
+  type FetchLike,
+  type Tool,
+  type Transport,
+} from '@modelcontextprotocol/client';
 import {
   getDefaultEnvironment,
   StdioClientTransport,
-} from '@modelcontextprotocol/sdk/client/stdio.js';
-// SSE is deprecated in the spec but still what many deployed servers speak;
-// a wrapper has to meet servers where they are.
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { type Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { type FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
+} from '@modelcontextprotocol/client/stdio';
 import { Agent, fetch as undiciFetch } from 'undici';
 
 import {
@@ -106,7 +112,7 @@ interface ChildRuntime {
   client?: Client;
   /** Pid of the spawned stdio child, kept to kill its whole tree on stop. */
   childPid?: number;
-  tools?: { name: string; description?: string | undefined; inputSchema: unknown }[];
+  tools?: Tool[];
   startPromise?: Promise<StartResult>;
   signInUrl?: string;
   lastError?: string;
@@ -117,6 +123,24 @@ function trace(message: string): void {
 }
 
 function errorMessage(error: unknown): string {
+  // Status, tool results and stderr include these errors, so retain their
+  // existing text across the SDK's change to typed errors.
+  if (error instanceof ProtocolError) {
+    return `MCP error ${String(error.code)}: ${error.message}`;
+  }
+  if (error instanceof SdkError) {
+    switch (error.code) {
+      case SdkErrorCode.RequestTimeout:
+        return `MCP error -32001: ${error.message}`;
+      case SdkErrorCode.ConnectionClosed:
+        return `MCP error -32000: ${error.message}`;
+      case SdkErrorCode.ClientHttpNotImplemented:
+      case SdkErrorCode.ClientHttpFailedToOpenStream:
+      case SdkErrorCode.ClientHttpFailedToTerminateSession:
+      case SdkErrorCode.ClientHttpUnexpectedContent:
+        return `Streamable HTTP error: ${error.message}`;
+    }
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -265,12 +289,7 @@ export function createChildServerManager(deps: ChildServerManagerDeps): ChildSer
 
     // eslint-disable-next-line @typescript-eslint/no-deprecated
     const sse = (): Transport => new SSEClientTransport(url, options);
-    // StreamableHTTPClientTransport declares `sessionId: string | undefined`
-    // where Transport says `sessionId?: string`; under
-    // exactOptionalPropertyTypes that is not assignable, so cast at the SDK
-    // boundary.
-    const streamable = (): Transport =>
-      new StreamableHTTPClientTransport(url, options) as unknown as Transport;
+    const streamable = (): Transport => new StreamableHTTPClientTransport(url, options);
 
     if (server.type === 'sse') {
       return { client: await connectWith(sse()) };
@@ -316,7 +335,9 @@ export function createChildServerManager(deps: ChildServerManagerDeps): ChildSer
           : await connectRemote(name, server, revealed, secretValues);
 
       try {
-        const { tools } = await client.listTools();
+        // The wrapper exposes the first page, as it did before the SDK's
+        // listTools helper began following cursors automatically.
+        const { tools } = await client.request({ method: 'tools/list' });
         entry.state = 'running';
         entry.client = client;
         if (pid === undefined) {
@@ -324,11 +345,7 @@ export function createChildServerManager(deps: ChildServerManagerDeps): ChildSer
         } else {
           entry.childPid = pid;
         }
-        entry.tools = tools.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-        }));
+        entry.tools = tools;
       } catch (error: unknown) {
         await client.close().catch(() => undefined);
         killProcessTree(pid);
@@ -526,7 +543,24 @@ export function createChildServerManager(deps: ChildServerManagerDeps): ChildSer
     }
 
     try {
-      return await entry.client.callTool({ name: toolName, arguments: args ?? {} }, undefined, toolCallRequestOptions(toolTimeoutMs, options));
+      const toolDefinition = entry.tools?.find((tool) => tool.name === toolName);
+      if (
+        toolDefinition?.execution?.taskSupport === 'required' &&
+        entry.client.getServerCapabilities()?.tasks?.requests?.tools?.call !== undefined
+      ) {
+        throw new ProtocolError(
+          INVALID_REQUEST,
+          `Tool "${toolName}" requires task-based execution. Use client.experimental.tasks.callToolStream() instead.`,
+        );
+      }
+      // No `toolDefinition` on purpose: with it the 2.x client compiles the child's DECLARED outputSchema and
+      // validates structured results against it inside the wrapper; a child whose outputSchema is malformed would
+      // then fail on EVERY call ("has an invalid outputSchema"). Without it the client looks up its tools/list
+      // cache, which the raw tools/list request above does not fill, so results are forwarded as in 1.x.
+      return await entry.client.callTool(
+        { name: toolName, arguments: args ?? {} },
+        toolCallRequestOptions(toolTimeoutMs, options),
+      );
     } catch (error: unknown) {
       // Mid-session transport errors can echo the request URL or upstream
       // response bodies; scrub the server's secret values before the message

@@ -1,10 +1,4 @@
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  type CallToolResult,
-  type Tool,
-} from '@modelcontextprotocol/sdk/types.js';
+import { Server, type CallToolResult, type Tool } from '@modelcontextprotocol/server';
 
 import { type ChildServerManager } from '../../application/child-server-manager.js';
 
@@ -51,9 +45,8 @@ function readServerArg(args: Record<string, unknown> | undefined): string {
  * children start and stop; `notifications/tools/list_changed` keeps the
  * client's view fresh.
  */
-// The low-level Server (not McpServer) is deliberate — the advanced use case
-// its deprecation notice reserves it for: a proxy must forward the children's
-// JSON Schemas verbatim, which the zod-based high-level API cannot express.
+// The low-level Server lets the proxy forward child schemas verbatim and
+// resolve the full list from the child manager on each request.
 // eslint-disable-next-line @typescript-eslint/no-deprecated
 export function createMcpServer({ children, version }: McpDependencies): Server {
   // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -70,7 +63,7 @@ export function createMcpServer({ children, version }: McpDependencies): Server 
     },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, () => {
+  server.setRequestHandler('tools/list', () => {
     const managementTools: Tool[] = [
       {
         name: STATUS_TOOL,
@@ -102,7 +95,7 @@ export function createMcpServer({ children, version }: McpDependencies): Server 
     return { tools: [...managementTools, ...childTools] };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request, extra): Promise<CallToolResult> => {
+  server.setRequestHandler('tools/call', async (request, { mcpReq }): Promise<CallToolResult> => {
     const { name, arguments: args } = request.params;
 
     try {
@@ -134,13 +127,13 @@ export function createMcpServer({ children, version }: McpDependencies): Server 
       // also keeps the wrapper's own timeout from expiring while the tool reports it is alive).
       const progressToken = request.params._meta?.progressToken;
       return (await children.callTool(name, args, {
-        signal: extra.signal,
+        signal: mcpReq.signal,
         ...(progressToken === undefined
           ? {}
           : {
               onProgress: (p) => {
-                void extra
-                  .sendNotification({ method: 'notifications/progress', params: { progressToken, ...p } })
+                void mcpReq
+                  .notify({ method: 'notifications/progress', params: { progressToken, ...p } })
                   .catch(() => undefined);
               },
             }),

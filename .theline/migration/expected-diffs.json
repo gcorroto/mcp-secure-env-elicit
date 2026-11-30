@@ -1,0 +1,30 @@
+[
+  {
+    "hash": "eda80abbf9e1",
+    "reason": "baseline-noise"
+  },
+  {
+    "hash": "b44e8c1208b3",
+    "reason": "baseline-noise"
+  },
+  {
+    "checkpoint": "contract",
+    "target": "capabilities",
+    "path": "/tools/listChanged",
+    "kind": "extra",
+    "reason": "the 2.x server advertises tools.listChanged"
+  },
+  {
+    "checkpoint": "behavior",
+    "target": "*",
+    "kind": "error",
+    "reason": "invalid arguments become an isError result in 2.x (cases tagged #invalid-args)"
+  },
+  {
+    "checkpoint": "behavior",
+    "target": "*",
+    "path": "/content/**",
+    "kind": "value",
+    "reason": "the validation message of invalid arguments changes with zod 4 / SDK 2.x (cases tagged #invalid-args)"
+  }
+]

@@ -7,10 +7,8 @@ import {
 } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { type Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { fromJsonSchema, InMemoryTransport, McpServer, parseJSONRPCMessage } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { generateSelfSignedCert } from '../src/adapters/http/tls.js';
@@ -35,9 +33,18 @@ interface Fixture {
 
 function buildMcpFixture(): McpServer {
   const server = new McpServer({ name: 'remote-fixture', version: '0.0.1' });
-  server.registerTool('ping', { description: 'Reply pong.', inputSchema: {} }, () => ({
-    content: [{ type: 'text', text: 'pong' }],
-  }));
+  server.registerTool(
+    'ping',
+    {
+      description: 'Reply pong.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {},
+        $schema: 'http://json-schema.org/draft-07/schema#',
+      }),
+    },
+    () => ({ content: [{ type: 'text', text: 'pong' }] }),
+  );
   return server;
 }
 
@@ -62,15 +69,33 @@ function closeServer(server: HttpServer): Promise<void> {
 
 /** A Streamable HTTP MCP endpoint at `/mcp`, capturing X-Api-Key headers. */
 async function startStreamableFixture(tls?: { key: string; cert: string }): Promise<Fixture> {
-  const mcp = buildMcpFixture();
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID() });
-  await mcp.connect(transport as unknown as Transport);
-
+  const sessions = new Map<string, NodeStreamableHTTPServerTransport>();
   const seenApiKeys: (string | undefined)[] = [];
 
   const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
     seenApiKeys.push(req.headers['x-api-key'] as string | undefined);
-    void transport.handleRequest(req, res);
+    const sessionId = req.headers['mcp-session-id'];
+    if (typeof sessionId === 'string') {
+      const transport = sessions.get(sessionId);
+      if (transport === undefined) {
+        res.writeHead(404).end();
+        return;
+      }
+      void transport.handleRequest(req, res);
+      return;
+    }
+
+    const mcp = buildMcpFixture();
+    const transport = new NodeStreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (id) => {
+        sessions.set(id, transport);
+      },
+      onsessionclosed: (id) => {
+        sessions.delete(id);
+      },
+    });
+    void mcp.connect(transport).then(() => transport.handleRequest(req, res));
   };
 
   const server =
@@ -84,7 +109,7 @@ async function startStreamableFixture(tls?: { key: string; cert: string }): Prom
     seenApiKeys,
     streamableAttempts: 0,
     close: async () => {
-      await transport.close().catch(() => undefined);
+      await Promise.all([...sessions.values()].map((t) => t.close().catch(() => undefined)));
       await closeServer(server);
     },
   };
@@ -92,9 +117,7 @@ async function startStreamableFixture(tls?: { key: string; cert: string }): Prom
 
 /** A legacy SSE MCP endpoint: GET `/sse` opens the stream, POST `/messages`. */
 async function startSseFixture(tls?: { key: string; cert: string }): Promise<Fixture> {
-  const mcp = buildMcpFixture();
-  // eslint-disable-next-line @typescript-eslint/no-deprecated
-  const sessions = new Map<string, SSEServerTransport>();
+  const sessions = new Map<string, InMemoryTransport>();
   const seenApiKeys: (string | undefined)[] = [];
 
   const fixture: Fixture = {
@@ -112,10 +135,25 @@ async function startSseFixture(tls?: { key: string; cert: string }): Promise<Fix
 
     if (req.method === 'GET' && url.pathname === '/sse') {
       seenApiKeys.push(req.headers['x-api-key'] as string | undefined);
-      // eslint-disable-next-line @typescript-eslint/no-deprecated
-      const transport = new SSEServerTransport('/messages', res);
-      sessions.set(transport.sessionId, transport);
-      void mcp.connect(transport);
+      // SDK 2.x supplies a legacy SSE client. Bridge its test endpoint to
+      // an in-memory transport and build a fresh MCP server per SSE stream.
+      const sessionId = randomUUID();
+      const [serverTransport, peer] = InMemoryTransport.createLinkedPair();
+      sessions.set(sessionId, peer);
+      peer.onmessage = (message) => {
+        res.write(`event: message\ndata: ${JSON.stringify(message)}\n\n`);
+      };
+      peer.onclose = () => {
+        sessions.delete(sessionId);
+        res.end();
+      };
+      res.on('close', () => {
+        void peer.close();
+      });
+      void buildMcpFixture().connect(serverTransport).then(() => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`event: endpoint\ndata: /messages?sessionId=${sessionId}\n\n`);
+      });
       return;
     }
 
@@ -125,7 +163,25 @@ async function startSseFixture(tls?: { key: string; cert: string }): Promise<Fix
         res.writeHead(404).end();
         return;
       }
-      void transport.handlePostMessage(req, res);
+      let body = '';
+      req.setEncoding('utf8').on('data', (chunk: string) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const message = parseJSONRPCMessage(JSON.parse(body));
+          void transport.send(message).then(
+            () => {
+              res.writeHead(202).end();
+            },
+            () => {
+              res.writeHead(410).end();
+            },
+          );
+        } catch {
+          res.writeHead(400).end();
+        }
+      });
       return;
     }
 

@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "from": "1.x",
+  "to": "2.x",
+  "rules": [
+    "Port exactly what the original did: same tools/commands/exports, same names, descriptions, defaults and outputs, unless a step says otherwise.",
+    "Keep the startup stderr messages (warnings about missing configuration included).",
+    "Do not edit `.theline/migration/*`: the plan, the parity spec, the expected diffs and the decisions belong to TheLine.",
+    "Never weaken, skip or delete an existing test.",
+    "In your final message (not as a task) summarise what you did."
+  ],
+  "units": [
+    {
+      "id": "u01",
+      "title": "Migrate to MCP SDK 2.x",
+      "kind": "upgrade",
+      "dependsOn": [],
+      "scope": [],
+      "steps": [
+        "Move from `@modelcontextprotocol/sdk` 1.x to the 2.x packages `@modelcontextprotocol/server` (and `@modelcontextprotocol/client` where a client is used), version 2.4.0 or later.",
+        "You may start with the codemod `npx @modelcontextprotocol/codemod@latest v1-to-v2 .`: it turns `server.tool(...)` into `registerTool(...)` with `z.object(...)` schemas, but it leaves zod 3 and the old startup code.",
+        "Upgrade zod to `^4.2.0` by hand, and replace the old stdio startup with `serveStdio(() => buildServer())`.",
+        "`serveStdio(() => buildServer())` returns a handle, not a promise: do not `await` it as if it were one.",
+        "In zod 4, `z.record` requires two arguments (key schema and value schema).",
+        "Update the package verification scripts that mention the old SDK or `zod-to-json-schema`.",
+        "Keep every startup warning printed to stderr (for example about undefined environment variables).",
+        "In smoke tests, never `execFileSync('npm', ...)` (it fails on Windows): run `process.execPath` with `node_modules/typescript/bin/tsc` instead.",
+        "With invalid arguments a 2.x tool returns a result with `isError: true` instead of a protocol error: that is the correct 2.x behaviour, do not emulate the 1.x error.",
+        "HTTP servers built on Express: 2.3.0 and later expect one server instance per connection.",
+        "Keep `tools/list` identical: tool names, descriptions, and per field the type, required flag, default value and description."
+      ],
+      "verify": {
+        "build": true,
+        "contract": true,
+        "corpus": [
+          "*"
+        ]
+      },
+      "expectedDiffs": [
+        {
+          "checkpoint": "contract",
+          "target": "capabilities",
+          "path": "/tools/listChanged",
+          "kind": "extra",
+          "reason": "the 2.x server advertises tools.listChanged"
+        },
+        {
+          "checkpoint": "behavior",
+          "target": "*",
+          "kind": "error",
+          "reason": "invalid arguments become an isError result in 2.x (cases tagged #invalid-args)"
+        },
+        {
+          "checkpoint": "behavior",
+          "target": "*",
+          "path": "/content/**",
+          "kind": "value",
+          "reason": "the validation message of invalid arguments changes with zod 4 / SDK 2.x (cases tagged #invalid-args)"
+        }
+      ],
+      "issue": "GR0-1702",
+      "passes": true,
+      "attempts": 0,
+      "openFingerprints": [],
+      "lastMatchRate": 1
+    }
+  ]
+}
