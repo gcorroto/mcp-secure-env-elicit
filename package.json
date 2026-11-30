@@ -59,7 +59,8 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/server": "^2.4.0",
     "express": "5.1.0",
     "selfsigned": "^5.5.0",
     "undici": "^7.28.0",
@@ -67,6 +68,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
+    "@modelcontextprotocol/node": "^2.1.2",
     "@types/express": "^5.0.6",
     "@types/node": "^22.20.1",
     "eslint": "^9.39.5",

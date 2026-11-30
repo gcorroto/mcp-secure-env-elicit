@@ -15,12 +15,7 @@ const NO_WATCHER: Watcher = { dispose: () => undefined };
 
 /**
  * Fire `onEof` when stdin reaches EOF — the stdio equivalent of the client
- * hanging up. `StdioServerTransport` (SDK 1.29.0) only subscribes to `'data'`
- * and `'error'`, so nothing else notices.
- *
- * Install this *after* the transport is connected: its `'data'` listener is
- * what puts stdin in flowing mode, which is what makes `'end'` fire. Resuming
- * the stream here instead would drop the client's first messages.
+ * hanging up. The caller is responsible for putting the stream in flowing mode.
  */
 export function watchStdinEof(stream: Readable, onEof: () => void): Watcher {
   let fired = false;

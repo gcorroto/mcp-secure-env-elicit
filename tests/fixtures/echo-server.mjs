@@ -3,8 +3,8 @@
 // tests can assert that resolved secrets reach the child's environment.
 import { writeFileSync } from 'node:fs';
 
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { fromJsonSchema, McpServer } from '@modelcontextprotocol/server';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 
 // Lets the shutdown test find this process and assert that it dies with the
@@ -19,7 +19,9 @@ server.registerTool(
   'echo',
   {
     description: 'Echo the message back together with FIXTURE_SECRET.',
-    inputSchema: { message: z.string() },
+    inputSchema: fromJsonSchema(
+      z.toJSONSchema(z.object({ message: z.string() }), { target: 'draft-7', io: 'input' }),
+    ),
   },
   ({ message }) => ({
     content: [
@@ -31,4 +33,4 @@ server.registerTool(
   }),
 );
 
-await server.connect(new StdioServerTransport());
+serveStdio(() => server);

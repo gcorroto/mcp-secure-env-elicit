@@ -6,10 +6,11 @@ import { readFileSync } from 'node:fs';
 import type { Server as HttpServer } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+
+import { serveStdio, StdioServerTransport, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 
 import { createHttpApp } from './adapters/http/create-http-app.js';
 import { resolveTheme } from './adapters/http/themes.js';
@@ -195,10 +196,12 @@ async function main(): Promise<void> {
   // Late binding: the secret service needs the MCP server (to elicit and to
   // read the client's capabilities), but the MCP server is built from the
   // child manager, which needs the secret service. The holder's `server` is
-  // set below before the transport connects — long before any tool call could
-  // trigger elicitation — so the bridge only ever reads it once it is set.
+  // set by the stdio factory before handling requests, so no tool call can
+  // trigger elicitation before the server is ready.
   const mcp: { server?: ReturnType<typeof createMcpServer> } = {};
   const clientBridge: McpClientBridge = {
+    // The legacy initialize-based connection advertises URL elicitation here.
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
     supportsUrlElicitation: () => Boolean(mcp.server?.getClientCapabilities()?.elicitation?.url),
     elicitUrl: async ({ message, url }, options) => {
       if (mcp.server === undefined) {
@@ -207,6 +210,7 @@ async function main(): Promise<void> {
 
       // Wait for the human sign-in rather than the SDK's 60s default; the
       // signal lets us dismiss the dialog once the values arrive via POST.
+      // eslint-disable-next-line @typescript-eslint/no-deprecated
       const result = await mcp.server.elicitInput(
         { mode: 'url', message, url, elicitationId: randomUUID() },
         options?.signal !== undefined
@@ -250,8 +254,6 @@ async function main(): Promise<void> {
     pathSettings,
     pathToken,
   });
-  const server = createMcpServer({ children, version });
-  mcp.server = server;
 
   const tls = await loadOrCreateTls({
     host: appConfig.host,
@@ -280,6 +282,10 @@ async function main(): Promise<void> {
   // Disposed on shutdown so a watcher can never fire mid-teardown.
   const watchers: Watcher[] = [];
 
+  // Keep the MCP connection writable while EOF shutdown stops the children
+  // and sends their final tool-list notifications.
+  const stdioInput = new PassThrough();
+  let stdio: StdioServerHandle | undefined;
   let shuttingDown = false;
   const shutdown = async (reason: string): Promise<void> => {
     if (shuttingDown) {
@@ -296,9 +302,11 @@ async function main(): Promise<void> {
     await children.stopAll().catch(() => undefined);
     vault.dispose();
     await Promise.all([
-      server.close().catch(() => undefined),
+      stdio?.close().catch(() => undefined),
       closeHttpServer(httpServer).catch(() => undefined),
     ]);
+    process.stdin.unpipe(stdioInput);
+    stdioInput.destroy();
   };
 
   const requestShutdown = (reason: string): void => {
@@ -336,9 +344,6 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => {
     requestShutdown('SIGTERM');
   });
-  server.onclose = () => {
-    requestShutdown('MCP transport closed');
-  };
 
   // Last resort, on every exit path (including the hard one above): no stdio
   // child may outlive the wrapper, or the leak just moves one level down.
@@ -362,7 +367,7 @@ async function main(): Promise<void> {
   // for all of them on startup would be a wall of dialogs (or log noise).
   // Servers whose secrets are still missing stay stopped and elicit on first
   // use (secure_env_start) instead.
-  server.oninitialized = () => {
+  const startConfiguredChildren = (): void => {
     const missingByName = new Map(
       children.status().map((child) => [child.name, child.missingSecrets]),
     );
@@ -394,30 +399,36 @@ async function main(): Promise<void> {
     }
   };
 
-  const transport = new StdioServerTransport();
-  try {
-    await server.connect(transport);
-  } catch (error: unknown) {
-    await shutdown('MCP connection failure');
-    throw error;
-  }
-
-  // `Protocol.connect` owns `transport.onclose`; chain rather than replace it.
-  const transportClosed = transport.onclose?.bind(transport);
-  transport.onclose = () => {
-    transportClosed?.();
-    requestShutdown('stdio transport closed');
+  const buildServer = (): ReturnType<typeof createMcpServer> => {
+    const server = createMcpServer({ children, version });
+    server.oninitialized = startConfiguredChildren;
+    mcp.server = server;
+    return server;
   };
 
-  // The client hanging up is an EOF on stdin, and nothing in the SDK watches
-  // for it: `StdioServerTransport.start()` only subscribes to 'data' and
-  // 'error', so `server.onclose` never fires on disconnect. Installed after
-  // connect(), whose 'data' listener is what makes 'end' fire at all.
+  // Watch the real stdin for disconnects; the transport closes after teardown.
   watchers.push(
     watchStdinEof(process.stdin, () => {
       requestShutdown('stdin closed (client disconnected)');
     }),
   );
+
+  const transport = new StdioServerTransport(stdioInput);
+  try {
+    stdio = serveStdio(() => buildServer(), { transport });
+    process.stdin.pipe(stdioInput, { end: false });
+  } catch (error: unknown) {
+    await shutdown('MCP connection failure');
+    throw error;
+  }
+
+  // The SDK owns transport.onclose. Chain its callback so errors that close
+  // the transport before EOF also shut down the HTTPS listener and children.
+  const transportClosed = transport.onclose;
+  transport.onclose = () => {
+    transportClosed?.();
+    requestShutdown(mcp.server === undefined ? 'stdio transport closed' : 'MCP transport closed');
+  };
 
   // stdout is reserved for MCP JSON-RPC messages when using stdio.
   process.stderr.write(
